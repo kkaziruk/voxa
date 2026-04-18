@@ -1,0 +1,8 @@
+uploads = []
+generated = []
+
+[[outputs]]
+id = "iL1Iv_-EaYSeumFYiJfM5"
+uri = "file://voxa-code-review-report.md"
+type = "text"
+title = "Voxa Code Review Report"
