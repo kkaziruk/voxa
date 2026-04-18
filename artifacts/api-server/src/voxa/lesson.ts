@@ -1,10 +1,11 @@
 /**
- * In-memory lesson state. Keyed by callSid.
- * Caller progress (across calls) lives in Supabase — this is per-call runtime state.
+ * In-memory lesson state per active call (keyed by callSid).
  */
 
+export type TargetLanguage = "spanish" | "french" | "portuguese";
+
 export type LessonPhase =
-  | "welcome"
+  | "language_select" // caller has not yet chosen a language
   | "phrase_1"
   | "phrase_2"
   | "phrase_3"
@@ -14,46 +15,53 @@ export interface LessonState {
   callSid: string;
   callerPhone: string | null;
   isReturningCaller: boolean;
-  phrasesAlreadyLearned: number; // 0-3: how many phrases this caller knew before this call
+  phrasesAlreadyLearned: number;
+  targetLanguage: TargetLanguage | null;
   phase: LessonPhase;
   turnCount: number;
   history: Array<{ role: "user" | "assistant"; content: string }>;
   startedAt: number;
 }
 
-/** Full ordered phase list. */
+export const LANGUAGE_PHRASES: Record<
+  TargetLanguage,
+  Array<{ target: string; en: string }>
+> = {
+  spanish: [
+    { target: "Un café, por favor", en: "A coffee, please" },
+    { target: "Con leche, por favor", en: "With milk, please" },
+    { target: "La cuenta, por favor", en: "The check, please" },
+  ],
+  french: [
+    { target: "Un café, s'il vous plaît", en: "A coffee, please" },
+    { target: "Avec du lait, s'il vous plaît", en: "With milk, please" },
+    { target: "L'addition, s'il vous plaît", en: "The check, please" },
+  ],
+  portuguese: [
+    { target: "Um café, por favor", en: "A coffee, please" },
+    { target: "Com leite, por favor", en: "With milk, please" },
+    { target: "A conta, por favor", en: "The check, please" },
+  ],
+};
+
 const FULL_PHASE_ORDER: LessonPhase[] = [
-  "welcome",
+  "language_select",
   "phrase_1",
   "phrase_2",
   "phrase_3",
   "goodbye",
 ];
 
-/** Phrases taught during the lesson, in order. */
-export const LESSON_PHRASES = [
-  { es: "Un café, por favor", en: "A coffee, please" },
-  { es: "Con leche, por favor", en: "With milk, please" },
-  { es: "La cuenta, por favor", en: "The bill, please" },
-];
-
-/**
- * Map phrases already learned to the first "new" phase.
- * e.g. if they've learned 1 phrase already, they skip phrase_1 and start at phrase_2.
- */
 function startingPhaseForProgress(phrasesLearned: number): LessonPhase {
-  if (phrasesLearned >= 3) return "goodbye"; // full review — all done
+  if (phrasesLearned >= 3) return "goodbye";
   if (phrasesLearned === 2) return "phrase_3";
   if (phrasesLearned === 1) return "phrase_2";
-  return "welcome";
+  return "language_select";
 }
 
-/**
- * Map a final phase to how many phrases the caller completed this call.
- */
 export function phrasesLearnedFromPhase(phase: LessonPhase): number {
   const counts: Record<LessonPhase, number> = {
-    welcome: 0,
+    language_select: 0,
     phrase_1: 1,
     phrase_2: 2,
     phrase_3: 3,
@@ -75,6 +83,7 @@ export function createLessonState(
     callerPhone,
     isReturningCaller,
     phrasesAlreadyLearned,
+    targetLanguage: null, // set after language selection
     phase: startingPhaseForProgress(phrasesAlreadyLearned),
     turnCount: 0,
     history: [],
@@ -84,6 +93,14 @@ export function createLessonState(
   return state;
 }
 
+export function setTargetLanguage(
+  callSid: string,
+  language: TargetLanguage,
+): void {
+  const state = sessions.get(callSid);
+  if (state) state.targetLanguage = language;
+}
+
 export function getLessonState(callSid: string): LessonState | null {
   return sessions.get(callSid) ?? null;
 }
@@ -91,11 +108,10 @@ export function getLessonState(callSid: string): LessonState | null {
 export function advancePhase(callSid: string): LessonPhase {
   const state = sessions.get(callSid);
   if (!state) throw new Error(`No state for callSid: ${callSid}`);
-
   const currentIndex = FULL_PHASE_ORDER.indexOf(state.phase);
   const nextPhase =
-    FULL_PHASE_ORDER[Math.min(currentIndex + 1, FULL_PHASE_ORDER.length - 1)];
-  state.phase = nextPhase!;
+    FULL_PHASE_ORDER[Math.min(currentIndex + 1, FULL_PHASE_ORDER.length - 1)]!;
+  state.phase = nextPhase;
   state.turnCount += 1;
   return state.phase;
 }
@@ -108,8 +124,8 @@ export function appendToHistory(
   const state = sessions.get(callSid);
   if (!state) return;
   state.history.push({ role, content });
-  if (state.history.length > 10) {
-    state.history = state.history.slice(-10);
+  if (state.history.length > 12) {
+    state.history = state.history.slice(-12);
   }
 }
 

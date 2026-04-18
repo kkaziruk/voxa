@@ -4,8 +4,10 @@ import { logger } from "../lib/logger";
 import {
   type LessonState,
   type LessonPhase,
-  LESSON_PHRASES,
+  type TargetLanguage,
+  LANGUAGE_PHRASES,
   appendToHistory,
+  setTargetLanguage,
 } from "./lesson";
 
 let _openai: OpenAI | null = null;
@@ -16,23 +18,25 @@ function getClient(): OpenAI {
   return _openai;
 }
 
-const FALLBACK_RESPONSES: Record<LessonPhase, string> = {
-  welcome:
-    "Hi! Welcome to Voxa. Today we practice ordering coffee in Spanish. Listen: Un café, por favor — A coffee, please. Now you try!",
-  phrase_1:
-    "Nice try! Now listen: Con leche, por favor — With milk, please. Repeat after me!",
-  phrase_2:
-    "Great effort! Next phrase: La cuenta, por favor — The bill, please. Give it a go!",
-  phrase_3:
-    "Almost there! Try putting it together: Un café con leche, por favor.",
-  goodbye:
-    "Wonderful work today! You learned three key phrases for ordering coffee in Spanish. ¡Hasta luego! — See you next time! Goodbye!",
+// ─── Language detection ───────────────────────────────────────────────────────
+
+const LANGUAGE_KEYWORDS: Record<string, TargetLanguage> = {
+  spanish: "spanish", español: "spanish", espanol: "spanish", spain: "spanish", espanhol: "spanish",
+  french: "french", français: "french", francais: "french", france: "french",
+  portuguese: "portuguese", português: "portuguese", portugues: "portuguese",
+  brasil: "portuguese", brazil: "portuguese", portugal: "portuguese",
 };
 
-/**
- * Given the user's spoken input and the current lesson state,
- * return the AI tutor's next response.
- */
+export function detectLanguageFromText(text: string): TargetLanguage | null {
+  const lower = text.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  for (const [keyword, lang] of Object.entries(LANGUAGE_KEYWORDS)) {
+    if (lower.includes(keyword)) return lang;
+  }
+  return null;
+}
+
+// ─── Main orchestrate function ────────────────────────────────────────────────
+
 export async function orchestrate(
   userInput: string,
   state: LessonState,
@@ -40,6 +44,14 @@ export async function orchestrate(
   const { phase, history } = state;
 
   appendToHistory(state.callSid, "user", userInput);
+
+  // During language_select, detect language first before calling GPT
+  if (phase === "language_select") {
+    const detected = detectLanguageFromText(userInput);
+    if (detected) {
+      setTargetLanguage(state.callSid, detected);
+    }
+  }
 
   const systemPrompt = buildSystemPrompt(phase, state);
 
@@ -55,98 +67,104 @@ export async function orchestrate(
     const completion = await getClient().chat.completions.create({
       model: "gpt-4o",
       max_tokens: 120,
-      temperature: 0.7,
+      temperature: 0.75,
       messages,
     });
 
     const reply =
       completion.choices[0]?.message?.content?.trim() ??
-      FALLBACK_RESPONSES[phase];
+      getFallback(phase, state);
 
     appendToHistory(state.callSid, "assistant", reply);
     return reply;
   } catch (err) {
     logger.error({ err }, "[Orchestrator] GPT request failed");
-    return FALLBACK_RESPONSES[phase];
+    return getFallback(phase, state);
   }
 }
 
-/**
- * Generate the first AI message — personalised for returning callers.
- */
-export function getWelcomeMessage(state?: LessonState): string {
-  if (!state) return FALLBACK_RESPONSES["welcome"];
+// ─── Opening greeting (played before user says anything) ─────────────────────
 
+export function getWelcomeMessage(state: LessonState): string {
   if (state.isReturningCaller && state.phrasesAlreadyLearned > 0) {
-    const learned = state.phrasesAlreadyLearned;
-    const nextPhrase = LESSON_PHRASES[learned];
-    if (!nextPhrase) {
-      // They've done all 3 — full review
-      return "Welcome back! You've already learned all three coffee phrases. Let's do a quick review together. Ready?";
-    }
-    const known = LESSON_PHRASES.slice(0, learned)
-      .map((p) => `"${p.es}"`)
-      .join(", ");
-    return `Welcome back! You already know ${known}. Today we continue with "${nextPhrase.es}" — ${nextPhrase.en}. Give it a try!`;
+    return `Welcome back! Good to hear from you again. Which language would you like to practice today — Spanish, French, or Portuguese?`;
   }
-
   if (state.isReturningCaller) {
-    return "Welcome back to Voxa! Great to have you again. Let's pick up your Spanish coffee lesson right where we left off. Ready?";
+    return `Hey, welcome back to Voxa! Which language are you practicing today — Spanish, French, or Portuguese?`;
   }
-
-  return FALLBACK_RESPONSES["welcome"];
+  return `Hi there! Welcome to Voxa, your AI language tutor. Which language would you like to practice today? Say Spanish, French, or Portuguese.`;
 }
+
+// ─── System prompt builder ────────────────────────────────────────────────────
 
 function buildSystemPrompt(phase: LessonPhase, state: LessonState): string {
-  const returning = state.isReturningCaller
-    ? `This is a returning caller. They have already learned ${state.phrasesAlreadyLearned} of 3 phrases in previous sessions.`
-    : "This is a first-time caller.";
+  const lang = state.targetLanguage;
+  const phrases = lang ? LANGUAGE_PHRASES[lang] : null;
+  const langName = lang ? lang.charAt(0).toUpperCase() + lang.slice(1) : "the target language";
 
-  const base = `You are Voxa — a friendly, encouraging Spanish language tutor on a phone call.
-${returning}
-CRITICAL rules for phone:
-- Keep every response under 40 words. Short and natural.
-- Never use bullet points, markdown, or lists.
-- Speak in complete, conversational sentences.
-- Be warm and encouraging even when correcting.
-- Always say the Spanish phrase out loud, then translate it in English in parentheses.`;
+  const base = `You are Voxa — a warm, natural-sounding AI language tutor on a live phone call.
+You speak with the energy of a real person, not a textbook.
+STRICT rules (phone call context):
+- Maximum 35 words per response. Be concise.
+- No bullet points, lists, or markdown.
+- Use natural spoken English with occasional ${langName} phrases.
+- Always say the ${langName} phrase first, then its English meaning in parentheses right after.
+- Be encouraging and react genuinely to what the user actually said.
+- If they got it right, say so warmly and move on. If close, celebrate the effort first then gently correct.
+- Never robotically repeat your own previous sentences.`;
 
-  const phaseInstructions: Record<LessonPhase, string> = {
-    welcome: `${base}
+  switch (phase) {
+    case "language_select":
+      return `${base}
 
-This is the start of the call. ${state.isReturningCaller && state.phrasesAlreadyLearned > 0
-  ? `Welcome them back warmly, remind them of what they already know, then introduce the next new phrase: "${LESSON_PHRASES[state.phrasesAlreadyLearned]?.es}" (${LESSON_PHRASES[state.phrasesAlreadyLearned]?.en}). Ask them to repeat it.`
-  : `Welcome them to Voxa. Tell them you'll practice ordering coffee in Spanish. Introduce the first phrase: "${LESSON_PHRASES[0]!.es}" (${LESSON_PHRASES[0]!.en}). Ask them to repeat it.`
-}`,
+The user just told you which language they want to practice.
+${lang
+  ? `They want to practice ${langName}. Confirm enthusiastically and introduce the first phrase: "${phrases![0]!.target}" (${phrases![0]!.en}). Ask them to repeat it naturally.`
+  : `You couldn't tell which language they chose. Ask them again simply: "Spanish, French, or Portuguese?"`
+}`;
 
-    phrase_1: `${base}
+    case "phrase_1":
+      if (!phrases) return base;
+      return `${base}
 
-The user just attempted to say: "${LESSON_PHRASES[0]!.es}" (${LESSON_PHRASES[0]!.en}).
-Give brief, kind feedback on their attempt.
-Then introduce the next phrase: "${LESSON_PHRASES[1]!.es}" (${LESSON_PHRASES[1]!.en}).
-Ask them to repeat it.`,
+The user just attempted phrase 1: "${phrases[0]!.target}" (${phrases[0]!.en}).
+React naturally to their actual attempt (good energy, brief). Then smoothly introduce phrase 2: "${phrases[1]!.target}" (${phrases[1]!.en}). Ask them to give it a try.`;
 
-    phrase_2: `${base}
+    case "phrase_2":
+      if (!phrases) return base;
+      return `${base}
 
-The user just attempted to say: "${LESSON_PHRASES[1]!.es}" (${LESSON_PHRASES[1]!.en}).
-Give brief, kind feedback. Introduce the next phrase: "${LESSON_PHRASES[2]!.es}" (${LESSON_PHRASES[2]!.en}).
-Ask them to repeat it.`,
+The user just attempted phrase 2: "${phrases[1]!.target}" (${phrases[1]!.en}).
+React naturally. Then introduce phrase 3: "${phrases[2]!.target}" (${phrases[2]!.en}). Encourage them to try it.`;
 
-    phrase_3: `${base}
+    case "phrase_3":
+      if (!phrases) return base;
+      return `${base}
 
-The user just attempted to say: "${LESSON_PHRASES[2]!.es}" (${LESSON_PHRASES[2]!.en}).
-Give brief, encouraging feedback. Then challenge them to order a full coffee with milk:
-"Un café con leche, por favor" (A coffee with milk, please). Ask them to try.`,
+The user just attempted phrase 3: "${phrases[2]!.target}" (${phrases[2]!.en}).
+React naturally. Now challenge them to combine all three phrases in a row as if they're at a café ordering. Make it fun and conversational.`;
 
-    goodbye: `${base}
+    case "goodbye":
+      return `${base}
 
-The lesson is ending. Congratulate the user warmly.
-${state.isReturningCaller
-  ? "Acknowledge their ongoing progress across multiple sessions."
-  : "Briefly recap the 3 phrases they learned today."
+Wrap up the lesson warmly. Congratulate them genuinely. Briefly remind them of the 3 ${langName} phrases they just practiced. Say goodbye naturally in both ${langName} and English. Keep it under 30 words — feel like a real sign-off, not a summary.`;
+
+    default:
+      return base;
+  }
 }
-Say goodbye in Spanish (Hasta luego!) and in English. Keep it warm and brief.`,
-  };
 
-  return phaseInstructions[phase];
+// ─── Fallback responses (if GPT fails) ───────────────────────────────────────
+
+function getFallback(phase: LessonPhase, state: LessonState): string {
+  const lang = state.targetLanguage ?? "spanish";
+  const phrases = LANGUAGE_PHRASES[lang];
+  const fallbacks: Record<LessonPhase, string> = {
+    language_select: "Which language would you like to practice? Spanish, French, or Portuguese?",
+    phrase_1: `Nice! Now try: "${phrases[1]!.target}" — ${phrases[1]!.en}. Go ahead!`,
+    phrase_2: `Great effort! Next: "${phrases[2]!.target}" — ${phrases[2]!.en}. Your turn!`,
+    phrase_3: `Almost there! Now try putting all three together like you're at a café!`,
+    goodbye: `Great work today! You've got the basics down. ¡Hasta luego! See you next time!`,
+  };
+  return fallbacks[phase];
 }

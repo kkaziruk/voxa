@@ -1,7 +1,7 @@
 import type { WebSocket } from "ws";
 import twilio from "twilio";
 import { transcribeAudio } from "./stt";
-import { synthesizeSpeech } from "./tts";
+import { streamSpeech, synthesizeSpeech } from "./tts";
 import { orchestrate, getWelcomeMessage } from "./orchestrator";
 import {
   createLessonState,
@@ -20,25 +20,25 @@ import {
 } from "./storage";
 import { logger } from "../lib/logger";
 
-const MIN_CHUNKS = 15;
-const MAX_CHUNKS = 200;
-const SILENCE_TIMEOUT_MS = 700;
+const MIN_CHUNKS = 10;       // ~200ms minimum audio before processing
+const MAX_CHUNKS = 250;      // hard cap
+const SILENCE_MS = 400;      // faster response than before
+const INTERRUPT_CHUNKS = 8;  // chunks of inbound audio needed to count as interruption
 
-interface TwilioMessage {
-  event: string;
-  media?: {
-    payload: string;
-    track: string;
-    timestamp: string;
-    chunk: string;
-  };
-  start?: {
-    callSid: string;
-    streamSid: string;
-    accountSid: string;
-    customParameters?: Record<string, string>;
-  };
-  stop?: { callSid: string };
+/**
+ * Mulaw 0xFF = silence. If most bytes are 0xFF the audio is silence.
+ * Returns true if there's meaningful voice energy.
+ */
+function hasVoiceEnergy(chunks: Buffer[]): boolean {
+  let nonSilent = 0;
+  let total = 0;
+  for (const chunk of chunks) {
+    for (const byte of chunk) {
+      if (byte !== 0xff && byte !== 0x7f) nonSilent++;
+      total++;
+    }
+  }
+  return total > 0 && nonSilent / total > 0.15;
 }
 
 export async function handleMediaStream(ws: WebSocket): Promise<void> {
@@ -49,27 +49,63 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
   let isProcessing = false;
   let lessonEnded = false;
 
+  // AbortController for the current TTS stream — allows interruption
+  let ttsController: AbortController | null = null;
+  let isSpeaking = false;
+
+  // Chunks received while AI was speaking (for interruption)
+  let interruptBuffer: Buffer[] = [];
+
   const clearSilenceTimer = () => {
-    if (silenceTimer) {
-      clearTimeout(silenceTimer);
-      silenceTimer = null;
-    }
+    if (silenceTimer) { clearTimeout(silenceTimer); silenceTimer = null; }
   };
 
-  const sendAudio = (audioBuffer: Buffer) => {
+  const sendAudio = (chunk: Buffer) => {
     if (ws.readyState !== ws.OPEN || !streamSid) return;
-    ws.send(
-      JSON.stringify({
-        event: "media",
-        streamSid,
-        media: { payload: audioBuffer.toString("base64") },
-      }),
-    );
+    ws.send(JSON.stringify({
+      event: "media",
+      streamSid,
+      media: { payload: chunk.toString("base64") },
+    }));
   };
 
   const sendClear = () => {
     if (ws.readyState !== ws.OPEN || !streamSid) return;
     ws.send(JSON.stringify({ event: "clear", streamSid }));
+  };
+
+  /**
+   * Stream TTS response back to Twilio in real-time.
+   * First chunk plays in ~300ms. Abortable mid-stream.
+   */
+  const streamReply = async (text: string): Promise<void> => {
+    if (!text) return;
+    ttsController = new AbortController();
+    isSpeaking = true;
+    try {
+      for await (const chunk of streamSpeech(text, ttsController.signal)) {
+        if (ttsController.signal.aborted) break;
+        sendAudio(chunk);
+      }
+    } finally {
+      isSpeaking = false;
+      ttsController = null;
+    }
+  };
+
+  /**
+   * Interrupt ongoing TTS if the caller starts speaking.
+   */
+  const interruptIfSpeaking = (): boolean => {
+    if (!isSpeaking) return false;
+    if (ttsController) {
+      ttsController.abort();
+      ttsController = null;
+    }
+    sendClear();
+    isSpeaking = false;
+    logger.info({ callSid }, "[Bridge] Interrupted by caller");
+    return true;
   };
 
   const hangUp = async () => {
@@ -86,8 +122,7 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       const accountSid = process.env["TWILIO_ACCOUNT_SID"];
       const authToken = process.env["TWILIO_AUTH_TOKEN"];
       if (accountSid && authToken) {
-        const client = twilio(accountSid, authToken);
-        await client.calls(callSid).update({ status: "completed" });
+        await twilio(accountSid, authToken).calls(callSid).update({ status: "completed" });
       }
     } catch (err) {
       logger.error({ err }, "[Bridge] Failed to hang up via REST");
@@ -96,37 +131,26 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
     ws.close();
   };
 
-  const processTurn = async () => {
-    if (!callSid || isProcessing || lessonEnded || audioChunks.length === 0)
-      return;
-    isProcessing = true;
+  const processTurn = async (chunks: Buffer[]) => {
+    if (!callSid || isProcessing || lessonEnded || chunks.length === 0) return;
+    if (!hasVoiceEnergy(chunks)) return;
 
-    const chunks = audioChunks.splice(0);
+    isProcessing = true;
     clearSilenceTimer();
 
     try {
       const audioBuffer = Buffer.concat(chunks);
-
-      if (audioBuffer.length < MIN_CHUNKS * 160) {
-        isProcessing = false;
-        return;
-      }
-
-      const { text } = await transcribeAudio(audioBuffer);
+      const { text, detectedLanguage } = await transcribeAudio(audioBuffer);
 
       if (!text) {
         logger.info({ callSid }, "[Bridge] Empty transcription, skipping");
-        isProcessing = false;
         return;
       }
 
-      logger.info({ callSid, text }, "[Bridge] Transcription");
+      logger.info({ callSid, text, detectedLanguage }, "[Bridge] Transcription");
 
       const state = getLessonState(callSid);
-      if (!state) {
-        isProcessing = false;
-        return;
-      }
+      if (!state) return;
 
       const nextPhase = advancePhase(callSid);
       const updatedState = getLessonState(callSid)!;
@@ -136,11 +160,8 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
 
       await saveTurn(callSid, updatedState.turnCount, text, reply, nextPhase);
 
-      const speechBuffer = await synthesizeSpeech(reply);
-      if (speechBuffer.length > 0) {
-        sendClear();
-        sendAudio(speechBuffer);
-      }
+      // Stream TTS back in real-time
+      await streamReply(reply);
 
       if (isLessonOver(nextPhase)) {
         lessonEnded = true;
@@ -150,36 +171,40 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       logger.error({ err }, "[Bridge] Turn processing error");
     } finally {
       isProcessing = false;
+
+      // If caller spoke while we were thinking/responding, process it now
+      if (interruptBuffer.length >= MIN_CHUNKS && !lessonEnded) {
+        const buffered = interruptBuffer.splice(0);
+        await processTurn(buffered);
+      }
     }
   };
 
   ws.on("message", async (raw: Buffer) => {
-    let msg: TwilioMessage;
+    let msg: Record<string, unknown>;
     try {
-      msg = JSON.parse(raw.toString()) as TwilioMessage;
+      msg = JSON.parse(raw.toString()) as Record<string, unknown>;
     } catch {
       return;
     }
 
-    switch (msg.event) {
+    switch (msg["event"]) {
       case "start": {
-        callSid = msg.start!.callSid;
-        streamSid = msg.start!.streamSid;
-        const callerPhone = msg.start!.customParameters?.["from"] ?? null;
+        const start = msg["start"] as {
+          callSid: string;
+          streamSid: string;
+          customParameters?: Record<string, string>;
+        };
+        callSid = start.callSid;
+        streamSid = start.streamSid;
+        const callerPhone = start.customParameters?.["from"] ?? null;
 
         logger.info({ callSid, streamSid, callerPhone }, "[Bridge] Stream started");
 
-        // Look up or create caller record in Supabase
         const callerRecord = callerPhone
           ? await getOrCreateCaller(callerPhone)
           : { totalCalls: 1, phrasesLearned: 0, isReturning: false };
 
-        logger.info(
-          { callerPhone, ...callerRecord },
-          "[Bridge] Caller loaded",
-        );
-
-        // Build lesson state using their stored progress
         const state = createLessonState(
           callSid,
           callerPhone,
@@ -187,34 +212,61 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
           callerRecord.isReturning,
         );
 
-        // Create session row in Supabase
         await createSession(callSid, callerPhone ?? undefined);
 
-        // Personalised welcome greeting
+        // Use non-streaming for the welcome (no user turn yet)
         const welcome = getWelcomeMessage(state);
         const welcomeAudio = await synthesizeSpeech(welcome);
-        if (welcomeAudio.length > 0) {
-          sendAudio(welcomeAudio);
-        }
+        if (welcomeAudio.length > 0) sendAudio(welcomeAudio);
         break;
       }
 
       case "media": {
-        if (!callSid || isProcessing || lessonEnded) return;
-        if (msg.media?.track !== "inbound") return;
+        const media = msg["media"] as {
+          payload: string;
+          track: string;
+        } | undefined;
 
-        const chunk = Buffer.from(msg.media.payload, "base64");
+        if (!callSid || lessonEnded) return;
+        if (media?.track !== "inbound") return;
+
+        const chunk = Buffer.from(media.payload, "base64");
+
+        // If AI is currently speaking, accumulate for potential interruption
+        if (isSpeaking) {
+          interruptBuffer.push(chunk);
+          if (
+            interruptBuffer.length >= INTERRUPT_CHUNKS &&
+            hasVoiceEnergy(interruptBuffer)
+          ) {
+            interruptIfSpeaking();
+            // Move interrupt buffer to main audio for processing
+            audioChunks.push(...interruptBuffer.splice(0));
+          }
+          return;
+        }
+
+        // Normal accumulation
+        if (isProcessing) {
+          interruptBuffer.push(chunk);
+          return;
+        }
+
         audioChunks.push(chunk);
 
         if (audioChunks.length >= MAX_CHUNKS) {
           clearSilenceTimer();
-          await processTurn();
+          const chunks = audioChunks.splice(0);
+          await processTurn(chunks);
           return;
         }
 
         if (audioChunks.length >= MIN_CHUNKS) {
           clearSilenceTimer();
-          silenceTimer = setTimeout(processTurn, SILENCE_TIMEOUT_MS);
+          silenceTimer = setTimeout(async () => {
+            const chunks = audioChunks.splice(0);
+            await processTurn(chunks);
+          }, SILENCE_MS);
         }
         break;
       }
@@ -222,6 +274,7 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       case "stop": {
         logger.info({ callSid }, "[Bridge] Stream stopped");
         clearSilenceTimer();
+        if (ttsController) ttsController.abort();
         if (callSid) {
           const state = getLessonState(callSid);
           if (state) {
@@ -244,6 +297,7 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
   ws.on("close", () => {
     logger.info({ callSid }, "[Bridge] WebSocket closed");
     clearSilenceTimer();
+    if (ttsController) ttsController.abort();
     if (callSid) deleteLessonState(callSid);
   });
 

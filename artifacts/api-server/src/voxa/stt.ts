@@ -11,20 +11,19 @@ function getClient(): OpenAI {
 
 export interface TranscriptionResult {
   text: string;
+  detectedLanguage: string | null; // ISO 639-1 code e.g. "en", "es", "fr"
   durationMs: number;
 }
 
 /**
- * Transcribe a buffer of raw mulaw 8kHz mono audio (as sent by Twilio)
- * using OpenAI Whisper. Builds a minimal WAV header around the raw bytes.
+ * Transcribe a buffer of raw mulaw 8kHz mono audio (as sent by Twilio).
+ * Returns the transcript and the language Whisper detected.
  */
 export async function transcribeAudio(
   audioBuffer: Buffer,
 ): Promise<TranscriptionResult> {
   const start = Date.now();
-
   const wavBuffer = buildMulawWav(audioBuffer);
-  // Use Uint8Array to satisfy BlobPart's strict ArrayBuffer requirement
   const blob = new Blob([new Uint8Array(wavBuffer)], { type: "audio/wav" });
   const file = new File([blob], "audio.wav", { type: "audio/wav" });
 
@@ -32,21 +31,28 @@ export async function transcribeAudio(
     const result = await getClient().audio.transcriptions.create({
       model: "whisper-1",
       file,
-      response_format: "text",
+      response_format: "verbose_json", // gives us language detection
     });
 
-    const text = (typeof result === "string" ? result : "").trim();
-    return { text, durationMs: Date.now() - start };
+    const text =
+      typeof result === "object" && "text" in result
+        ? String(result.text).trim()
+        : "";
+
+    const detectedLanguage =
+      typeof result === "object" && "language" in result
+        ? String(result.language)
+        : null;
+
+    logger.debug({ text, detectedLanguage }, "[STT] Transcription result");
+
+    return { text, detectedLanguage, durationMs: Date.now() - start };
   } catch (err) {
     logger.error({ err }, "[STT] Whisper transcription failed");
-    return { text: "", durationMs: Date.now() - start };
+    return { text: "", detectedLanguage: null, durationMs: Date.now() - start };
   }
 }
 
-/**
- * Build a minimal WAVE file header around raw mulaw 8kHz mono PCM data.
- * Twilio Media Streams send 8-bit mulaw, 8000 Hz, mono.
- */
 function buildMulawWav(pcmData: Buffer): Buffer {
   const sampleRate = 8000;
   const numChannels = 1;
