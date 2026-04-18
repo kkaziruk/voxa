@@ -35,25 +35,37 @@ export async function query<T = Record<string, unknown>>(
  */
 export async function ensureSchema(): Promise<void> {
   await getPool().query(`
+    CREATE TABLE IF NOT EXISTS callers (
+      id              SERIAL PRIMARY KEY,
+      phone_number    VARCHAR(20) UNIQUE NOT NULL,
+      total_calls     INTEGER NOT NULL DEFAULT 0,
+      phrases_learned INTEGER NOT NULL DEFAULT 0,
+      first_call_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_call_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
     CREATE TABLE IF NOT EXISTS sessions (
-      id            SERIAL PRIMARY KEY,
-      call_sid      VARCHAR(64) UNIQUE NOT NULL,
-      started_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      ended_at      TIMESTAMPTZ,
+      id               SERIAL PRIMARY KEY,
+      call_sid         VARCHAR(64) UNIQUE NOT NULL,
+      caller_phone     VARCHAR(20),
+      started_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      ended_at         TIMESTAMPTZ,
       duration_seconds INTEGER,
-      total_turns   INTEGER DEFAULT 0,
-      final_phase   VARCHAR(20)
+      total_turns      INTEGER DEFAULT 0,
+      final_phase      VARCHAR(20)
     );
 
     CREATE TABLE IF NOT EXISTS turns (
-      id            SERIAL PRIMARY KEY,
-      call_sid      VARCHAR(64) NOT NULL REFERENCES sessions(call_sid) ON DELETE CASCADE,
-      turn_number   INTEGER NOT NULL,
+      id              SERIAL PRIMARY KEY,
+      call_sid        VARCHAR(64) NOT NULL REFERENCES sessions(call_sid) ON DELETE CASCADE,
+      turn_number     INTEGER NOT NULL,
       user_transcript TEXT,
-      ai_response   TEXT,
-      phase         VARCHAR(20),
-      created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      ai_response     TEXT,
+      phase           VARCHAR(20),
+      created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE sessions ADD COLUMN IF NOT EXISTS caller_phone VARCHAR(20);
   `);
   logger.info("[DB] Schema ready");
 }

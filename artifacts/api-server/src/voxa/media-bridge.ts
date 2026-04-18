@@ -9,8 +9,15 @@ import {
   advancePhase,
   deleteLessonState,
   isLessonOver,
+  phrasesLearnedFromPhase,
 } from "./lesson";
-import { createSession, saveTurn, closeSession } from "./storage";
+import {
+  getOrCreateCaller,
+  createSession,
+  saveTurn,
+  closeSession,
+  updateCallerProgress,
+} from "./storage";
 import { logger } from "../lib/logger";
 
 const MIN_CHUNKS = 15;
@@ -19,7 +26,6 @@ const SILENCE_TIMEOUT_MS = 700;
 
 interface TwilioMessage {
   event: string;
-  sequenceNumber?: string;
   media?: {
     payload: string;
     track: string;
@@ -30,9 +36,9 @@ interface TwilioMessage {
     callSid: string;
     streamSid: string;
     accountSid: string;
+    customParameters?: Record<string, string>;
   };
-  stop?: { callSid: string; accountSid: string };
-  dtmf?: { digit: string };
+  stop?: { callSid: string };
 }
 
 export async function handleMediaStream(ws: WebSocket): Promise<void> {
@@ -70,7 +76,11 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
     if (!callSid) return;
     const state = getLessonState(callSid);
     if (state) {
+      const phrasesLearned = phrasesLearnedFromPhase(state.phase);
       await closeSession(callSid, state.turnCount, state.phase, state.startedAt);
+      if (state.callerPhone) {
+        await updateCallerProgress(state.callerPhone, phrasesLearned);
+      }
     }
     try {
       const accountSid = process.env["TWILIO_ACCOUNT_SID"];
@@ -124,7 +134,6 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       const reply = await orchestrate(text, updatedState);
       logger.info({ callSid, reply, phase: nextPhase }, "[Bridge] AI reply");
 
-      // Save the turn to Supabase
       await saveTurn(callSid, updatedState.turnCount, text, reply, nextPhase);
 
       const speechBuffer = await synthesizeSpeech(reply);
@@ -156,14 +165,33 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       case "start": {
         callSid = msg.start!.callSid;
         streamSid = msg.start!.streamSid;
-        logger.info({ callSid, streamSid }, "[Bridge] Stream started");
+        const callerPhone = msg.start!.customParameters?.["from"] ?? null;
 
-        createLessonState(callSid);
+        logger.info({ callSid, streamSid, callerPhone }, "[Bridge] Stream started");
 
-        // Create session row in Supabase immediately
-        await createSession(callSid);
+        // Look up or create caller record in Supabase
+        const callerRecord = callerPhone
+          ? await getOrCreateCaller(callerPhone)
+          : { totalCalls: 1, phrasesLearned: 0, isReturning: false };
 
-        const welcome = getWelcomeMessage();
+        logger.info(
+          { callerPhone, ...callerRecord },
+          "[Bridge] Caller loaded",
+        );
+
+        // Build lesson state using their stored progress
+        const state = createLessonState(
+          callSid,
+          callerPhone,
+          callerRecord.phrasesLearned,
+          callerRecord.isReturning,
+        );
+
+        // Create session row in Supabase
+        await createSession(callSid, callerPhone ?? undefined);
+
+        // Personalised welcome greeting
+        const welcome = getWelcomeMessage(state);
         const welcomeAudio = await synthesizeSpeech(welcome);
         if (welcomeAudio.length > 0) {
           sendAudio(welcomeAudio);
@@ -197,7 +225,11 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
         if (callSid) {
           const state = getLessonState(callSid);
           if (state) {
+            const phrasesLearned = phrasesLearnedFromPhase(state.phase);
             await closeSession(callSid, state.turnCount, state.phase, state.startedAt);
+            if (state.callerPhone) {
+              await updateCallerProgress(state.callerPhone, phrasesLearned);
+            }
           }
           deleteLessonState(callSid);
         }

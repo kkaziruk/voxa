@@ -3,10 +3,6 @@ import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
 
-/**
- * Return the WebSocket URL for the media stream.
- * Prefers PUBLIC_URL env var, then falls back to Replit's domain.
- */
 function getStreamUrl(): string {
   const base =
     process.env["PUBLIC_URL"] ??
@@ -20,15 +16,17 @@ function getStreamUrl(): string {
     );
   }
 
-  // Convert https:// → wss:// (or http:// → ws://)
-  const wsBase = base.replace(/^https:\/\//, "wss://").replace(/^http:\/\//, "ws://");
+  const wsBase = base
+    .replace(/^https:\/\//, "wss://")
+    .replace(/^http:\/\//, "ws://");
   return `${wsBase}/api/media-stream`;
 }
 
 /**
  * POST /api/incoming-call
  * Twilio hits this when someone calls your number.
- * We respond with TwiML that opens a Media Stream back to our server.
+ * We pass the caller's phone number as a custom stream parameter
+ * so the WebSocket handler can look up their progress.
  */
 router.post("/incoming-call", (req, res) => {
   let streamUrl: string;
@@ -40,12 +38,16 @@ router.post("/incoming-call", (req, res) => {
     return;
   }
 
-  req.log.info({ streamUrl }, "[Twilio] Incoming call — opening media stream");
+  const from: string = (req.body as Record<string, string>)["From"] ?? "";
+
+  req.log.info({ streamUrl, from }, "[Twilio] Incoming call — opening media stream");
 
   const twiml = `<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect>
-    <Stream url="${streamUrl}" />
+    <Stream url="${streamUrl}">
+      <Parameter name="from" value="${from}" />
+    </Stream>
   </Connect>
 </Response>`;
 
