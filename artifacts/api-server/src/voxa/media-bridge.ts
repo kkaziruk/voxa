@@ -10,12 +10,12 @@ import {
   deleteLessonState,
   isLessonOver,
 } from "./lesson";
+import { createSession, saveTurn, closeSession } from "./storage";
 import { logger } from "../lib/logger";
 
-// Twilio sends 20ms chunks of mulaw 8kHz. Collect until silence.
-const MIN_CHUNKS = 15; // ~300ms minimum utterance before we consider it real speech
-const MAX_CHUNKS = 200; // ~4 seconds max before forcing transcription
-const SILENCE_TIMEOUT_MS = 700; // 700ms of no audio = end of speech
+const MIN_CHUNKS = 15;
+const MAX_CHUNKS = 200;
+const SILENCE_TIMEOUT_MS = 700;
 
 interface TwilioMessage {
   event: string;
@@ -35,10 +35,6 @@ interface TwilioMessage {
   dtmf?: { digit: string };
 }
 
-/**
- * Handle one Twilio Media Stream WebSocket connection.
- * One connection = one phone call.
- */
 export async function handleMediaStream(ws: WebSocket): Promise<void> {
   let callSid: string | null = null;
   let streamSid: string | null = null;
@@ -60,9 +56,7 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       JSON.stringify({
         event: "media",
         streamSid,
-        media: {
-          payload: audioBuffer.toString("base64"),
-        },
+        media: { payload: audioBuffer.toString("base64") },
       }),
     );
   };
@@ -74,6 +68,10 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
 
   const hangUp = async () => {
     if (!callSid) return;
+    const state = getLessonState(callSid);
+    if (state) {
+      await closeSession(callSid, state.turnCount, state.phase, state.startedAt);
+    }
     try {
       const accountSid = process.env["TWILIO_ACCOUNT_SID"];
       const authToken = process.env["TWILIO_AUTH_TOKEN"];
@@ -82,9 +80,9 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
         await client.calls(callSid).update({ status: "completed" });
       }
     } catch (err) {
-      logger.error({ err }, "[Bridge] Failed to hang up call via REST");
+      logger.error({ err }, "[Bridge] Failed to hang up via REST");
     }
-    if (callSid) deleteLessonState(callSid);
+    deleteLessonState(callSid);
     ws.close();
   };
 
@@ -99,7 +97,6 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
     try {
       const audioBuffer = Buffer.concat(chunks);
 
-      // Skip very short clips (background noise, breathing)
       if (audioBuffer.length < MIN_CHUNKS * 160) {
         isProcessing = false;
         return;
@@ -108,7 +105,7 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       const { text } = await transcribeAudio(audioBuffer);
 
       if (!text) {
-        logger.info({ callSid }, "[Bridge] Empty transcription, skipping turn");
+        logger.info({ callSid }, "[Bridge] Empty transcription, skipping");
         isProcessing = false;
         return;
       }
@@ -121,24 +118,23 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
         return;
       }
 
-      // Advance to next phase before generating response
       const nextPhase = advancePhase(callSid);
       const updatedState = getLessonState(callSid)!;
 
       const reply = await orchestrate(text, updatedState);
       logger.info({ callSid, reply, phase: nextPhase }, "[Bridge] AI reply");
 
-      // Convert reply to speech and stream it back
+      // Save the turn to Supabase
+      await saveTurn(callSid, updatedState.turnCount, text, reply, nextPhase);
+
       const speechBuffer = await synthesizeSpeech(reply);
       if (speechBuffer.length > 0) {
         sendClear();
         sendAudio(speechBuffer);
       }
 
-      // End the call after the goodbye message plays
       if (isLessonOver(nextPhase)) {
         lessonEnded = true;
-        // Give the audio 5 seconds to play before hanging up
         setTimeout(hangUp, 5000);
       }
     } catch (err) {
@@ -160,11 +156,13 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       case "start": {
         callSid = msg.start!.callSid;
         streamSid = msg.start!.streamSid;
-        logger.info({ callSid, streamSid }, "[Bridge] Media stream started");
+        logger.info({ callSid, streamSid }, "[Bridge] Stream started");
 
         createLessonState(callSid);
 
-        // Send welcome greeting immediately
+        // Create session row in Supabase immediately
+        await createSession(callSid);
+
         const welcome = getWelcomeMessage();
         const welcomeAudio = await synthesizeSpeech(welcome);
         if (welcomeAudio.length > 0) {
@@ -175,19 +173,17 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
 
       case "media": {
         if (!callSid || isProcessing || lessonEnded) return;
-        if (msg.media?.track !== "inbound") return; // only process caller audio
+        if (msg.media?.track !== "inbound") return;
 
         const chunk = Buffer.from(msg.media.payload, "base64");
         audioChunks.push(chunk);
 
-        // Force-process if we hit the max chunk limit
         if (audioChunks.length >= MAX_CHUNKS) {
           clearSilenceTimer();
           await processTurn();
           return;
         }
 
-        // Start silence timer once we have enough audio to be meaningful
         if (audioChunks.length >= MIN_CHUNKS) {
           clearSilenceTimer();
           silenceTimer = setTimeout(processTurn, SILENCE_TIMEOUT_MS);
@@ -196,9 +192,15 @@ export async function handleMediaStream(ws: WebSocket): Promise<void> {
       }
 
       case "stop": {
-        logger.info({ callSid }, "[Bridge] Media stream stopped");
+        logger.info({ callSid }, "[Bridge] Stream stopped");
         clearSilenceTimer();
-        if (callSid) deleteLessonState(callSid);
+        if (callSid) {
+          const state = getLessonState(callSid);
+          if (state) {
+            await closeSession(callSid, state.turnCount, state.phase, state.startedAt);
+          }
+          deleteLessonState(callSid);
+        }
         break;
       }
 

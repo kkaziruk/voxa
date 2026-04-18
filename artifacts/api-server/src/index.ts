@@ -2,6 +2,7 @@ import { createServer } from "http";
 import { WebSocketServer } from "ws";
 import app from "./app";
 import { handleMediaStream } from "./voxa/media-bridge";
+import { ensureSchema } from "./voxa/db";
 import { logger } from "./lib/logger";
 
 const rawPort = process.env["PORT"];
@@ -41,4 +42,8 @@ httpServer.on("error", (err) => {
 
 httpServer.listen(port, () => {
   logger.info({ port }, "Server listening");
+  // Create Supabase tables if they don't exist yet
+  ensureSchema().catch((err) =>
+    logger.error({ err }, "Failed to ensure DB schema"),
+  );
 });
