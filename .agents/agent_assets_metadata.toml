@@ -12,3 +12,9 @@ id = "BQKPifJHuVbXSrLSjIO2d"
 uri = "file://voxa-code-review-report-v2.md"
 type = "text"
 title = "Voxa Code Review Report v2 — Railway Update"
+
+[[outputs]]
+id = "MeJ2dBQnK4CskzOmihSVY"
+uri = "file://voxa-technical-changes.md"
+type = "text"
+title = "Voxa — Technical Change Document (For Team Review & Approval)"
