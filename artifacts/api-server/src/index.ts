@@ -1,7 +1,7 @@
 import { createServer } from "http";
 import { WebSocketServer } from "ws";
 import app from "./app";
-import { handleMediaStream } from "./voxa/media-bridge";
+import { handleMediaStream } from "./voxa/realtime-bridge";
 import { ensureSchema } from "./voxa/db";
 import { logger } from "./lib/logger";
 
