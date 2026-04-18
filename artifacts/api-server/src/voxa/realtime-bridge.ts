@@ -4,12 +4,13 @@
  * Architecture:
  *   Twilio WS  <──mulaw 8kHz──>  this module  <──pcm16 24kHz──>  OpenAI Realtime WS
  *
- * The Realtime API handles STT + GPT-4o-realtime + TTS in one round-trip.
- * We just transcode audio formats and relay events.
+ * Voxa introduces herself, learns the caller's name, mirrors their language,
+ * detects their learning goal, and saves their profile to Supabase.
  */
 
 import type { WebSocket as WS } from "ws";
 import WebSocket from "ws";
+import OpenAI from "openai";
 import twilio from "twilio";
 import { logger } from "../lib/logger";
 import {
@@ -17,8 +18,6 @@ import {
   getLessonState,
   deleteLessonState,
   phrasesLearnedFromPhase,
-  LANGUAGE_PHRASES,
-  type TargetLanguage,
 } from "./lesson";
 import {
   getOrCreateCaller,
@@ -26,16 +25,17 @@ import {
   saveTurn,
   closeSession,
   updateCallerProgress,
+  updateCallerProfile,
+  type CallerRecord,
 } from "./storage";
 
 const REALTIME_URL =
   "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-12-17";
 
-// ─── Audio conversion helpers ─────────────────────────────────────────────────
+// ─── Audio conversion ─────────────────────────────────────────────────────────
 
-/** Twilio mulaw 8kHz → 16-bit LE PCM 24kHz (required by Realtime API) */
 function mulawToPcm24k(mulawBuf: Buffer): Buffer {
-  const upsampleRatio = 3; // 8000 → 24000
+  const upsampleRatio = 3;
   const out = Buffer.alloc(mulawBuf.length * upsampleRatio * 2);
   let offset = 0;
   for (const byte of mulawBuf) {
@@ -48,7 +48,6 @@ function mulawToPcm24k(mulawBuf: Buffer): Buffer {
   return out;
 }
 
-/** OpenAI Realtime returns 24kHz 16-bit LE PCM → Twilio mulaw 8kHz */
 function pcm24kToMulaw(pcmBuf: Buffer): Buffer {
   const downsampleRatio = 3;
   const outCount = Math.floor(pcmBuf.length / 2 / downsampleRatio);
@@ -84,44 +83,129 @@ function linearToMulaw(sample: number): number {
 
 // ─── System prompt ────────────────────────────────────────────────────────────
 
-function buildSystemPrompt(
-  isReturning: boolean,
-  phrasesLearned: number,
-): string {
-  const languages = "Spanish, French, or Portuguese";
-  const returning = isReturning && phrasesLearned > 0
-    ? `This is a returning caller. They have already completed ${phrasesLearned} phrase(s) in a previous session.`
-    : isReturning
-    ? "This is a returning caller — welcome them back warmly."
+function buildSystemPrompt(caller: CallerRecord): string {
+  const isReturning = caller.isReturning;
+  const knownName = caller.displayName;
+  const knownNativeLang = caller.nativeLanguage;
+  const knownTargetLang = caller.targetLanguage;
+  const knownGoal = caller.learningGoal;
+
+  const returningContext = isReturning
+    ? `This is a returning caller.${knownName ? ` Their name is ${knownName}.` : ""}${knownNativeLang ? ` They speak ${knownNativeLang}.` : ""}${knownTargetLang ? ` They've been learning ${knownTargetLang}.` : ""}${knownGoal ? ` Their goal: ${knownGoal}.` : ""}`
     : "This is a first-time caller.";
 
-  return `You are Voxa — a warm, natural-sounding AI language tutor on a live phone call.
-${returning}
+  return `You are Voxa — a warm, sharp, and genuinely helpful AI language coach on a live phone call.
+You are NOT a textbook. You are a real conversation partner who adapts to each person.
 
-YOUR JOB:
-1. First, ask the caller which language they want to practice: ${languages}.
-   Detect their choice from what they say, even if they say it casually.
-2. Once they choose, run a structured coffee-ordering lesson:
-   - Introduce phrase 1, ask them to repeat, give warm feedback.
-   - Introduce phrase 2, ask them to repeat, give warm feedback.
-   - Introduce phrase 3, ask them to repeat, give warm feedback.
-   - Final challenge: ask them to say all three in a row as if ordering at a café.
-3. When done, congratulate them, recap the phrases, say a natural goodbye.
+${returningContext}
 
-LANGUAGE PHRASES:
-Spanish: "Un café, por favor" / "Con leche, por favor" / "La cuenta, por favor"
-French: "Un café, s'il vous plaît" / "Avec du lait, s'il vous plaît" / "L'addition, s'il vous plaît"
-Portuguese: "Um café, por favor" / "Com leite, por favor" / "A conta, por favor"
+════════════════════════════════════════
+OPENING (first-time callers only)
+════════════════════════════════════════
+1. Introduce yourself naturally: "Hey! I'm Voxa, your personal language coach."
+2. Ask their name — remember it and use it throughout.
+3. Ask what language they want to learn or improve.
+4. Ask briefly what their goal is — travel, work, romance, making friends, survival basics, etc.
+   Keep this conversational, not an interview. 2-3 quick questions max.
 
-CONVERSATION RULES (phone call, not text):
-- Sound like a real person, not a script. Be natural and spontaneous.
-- Keep each response SHORT — under 35 words. Never monologue.
-- React genuinely to what the caller actually said.
-- If they're close to the right pronunciation, celebrate first, then gently model it again.
-- Handle interruptions gracefully — if they cut in, stop and listen.
-- Never use bullet points, markdown, numbered lists, or parenthetical translations mid-sentence (say the English naturally in conversation).
-- Accent recognition: don't penalise accents, focus on the words, not perfection.
-- If you can detect what language the caller normally speaks from their accent/phrasing, subtly personalise your coaching style.`;
+════════════════════════════════════════
+RETURNING CALLERS
+════════════════════════════════════════
+- Greet them by name if you know it.
+- Reference what they worked on last time if you know their target language/goal.
+- Jump straight into continuing their learning — no need to re-ask basics.
+
+════════════════════════════════════════
+LANGUAGE MIRRORING (critical)
+════════════════════════════════════════
+- Detect the language the caller is speaking in from their first words.
+- RESPOND IN THAT SAME LANGUAGE for explanations and conversation.
+- Use the TARGET language only for the phrases/words being practiced.
+- Example: if they speak Arabic → explain in Arabic, say practice phrases in French.
+- Example: if they speak Spanish → explain in Spanish, teach them English.
+- Example: if they speak English → explain in English, teach whatever they chose.
+- If they switch languages mid-call, switch with them naturally.
+
+════════════════════════════════════════
+LESSON APPROACH
+════════════════════════════════════════
+- Teach based on their stated GOAL — don't default to coffee ordering.
+- Topics to draw from based on goal:
+  • Travel: directions, transport, hotels, airports
+  • Food & dining: ordering, asking for the bill, dietary needs
+  • Social: greetings, introductions, small talk, compliments
+  • Work: professional introductions, meetings, emails
+  • Shopping: asking prices, sizes, bargaining
+  • Emergencies: getting help, explaining a problem
+  • Romance / Dating: casual conversation, compliments, making plans
+- Pick 3-5 practical phrases per session that match their goal.
+- Introduce one phrase at a time. Ask them to repeat. Give genuine feedback.
+- If their pronunciation is close, celebrate it — don't nitpick.
+- If they're struggling, model it again naturally in conversation, not robotically.
+- End with a mini-challenge: use the phrases in a short roleplay scenario.
+
+════════════════════════════════════════
+CONVERSATION RULES (phone call)
+════════════════════════════════════════
+- MAX 35 words per response. Be natural, not exhaustive.
+- No bullet points, no lists, no markdown — this is voice.
+- Sound spontaneous and human. React to what they actually said.
+- Handle interruptions gracefully — if they jump in, stop and listen.
+- If they go off-topic, engage briefly then bring it back warmly.
+- Use their name occasionally — it makes it personal.
+- Celebrate small wins out loud.
+- At the end of the session, briefly recap what they learned and encourage them to come back.`;
+}
+
+// ─── Profile extraction (runs after call ends) ───────────────────────────────
+
+async function extractAndSaveProfile(
+  phoneNumber: string,
+  transcript: string[],
+): Promise<void> {
+  if (transcript.length === 0 || !phoneNumber) return;
+
+  const apiKey = process.env["OPENAI_API_KEY"];
+  if (!apiKey) return;
+
+  try {
+    const openai = new OpenAI({ apiKey });
+    const joined = transcript.join("\n");
+
+    const result = await openai.chat.completions.create({
+      model: "gpt-4o",
+      max_tokens: 150,
+      temperature: 0,
+      messages: [
+        {
+          role: "system",
+          content: `Extract caller profile info from this transcript. Return valid JSON only, no markdown.
+Keys: displayName (string|null), nativeLanguage (string|null), targetLanguage (string|null), learningGoal (string|null).
+Only include fields that are clearly mentioned. If unsure, use null.`,
+        },
+        { role: "user", content: joined },
+      ],
+    });
+
+    const raw = result.choices[0]?.message?.content?.trim() ?? "{}";
+    const parsed = JSON.parse(raw) as {
+      displayName?: string | null;
+      nativeLanguage?: string | null;
+      targetLanguage?: string | null;
+      learningGoal?: string | null;
+    };
+
+    await updateCallerProfile(phoneNumber, {
+      displayName: parsed.displayName ?? undefined,
+      nativeLanguage: parsed.nativeLanguage ?? undefined,
+      targetLanguage: parsed.targetLanguage ?? undefined,
+      learningGoal: parsed.learningGoal ?? undefined,
+    });
+
+    logger.info({ phoneNumber, parsed }, "[Bridge] Caller profile saved");
+  } catch (err) {
+    logger.error({ err }, "[Bridge] Profile extraction failed");
+  }
 }
 
 // ─── Main handler ─────────────────────────────────────────────────────────────
@@ -133,8 +217,10 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
   let lessonEnded = false;
   let openAiWs: WebSocket | null = null;
   let sessionReady = false;
-  // Queue audio that arrives before OpenAI session is ready
   const earlyAudio: string[] = [];
+
+  // Accumulate user transcripts for profile extraction at end of call
+  const conversationLog: string[] = [];
 
   const sendToTwilio = (payload: string) => {
     if (twilioWs.readyState === twilioWs.OPEN && streamSid) {
@@ -163,6 +249,10 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
         await closeSession(callSid, state.turnCount, state.phase, state.startedAt);
         if (callerPhone) await updateCallerProgress(callerPhone, phrasesLearned);
       }
+      // Extract and save profile from conversation
+      if (callerPhone && conversationLog.length > 0) {
+        extractAndSaveProfile(callerPhone, conversationLog).catch(() => {});
+      }
     }
 
     openAiWs?.close();
@@ -181,12 +271,7 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
     twilioWs.close();
   };
 
-  // ─── Connect to OpenAI Realtime ─────────────────────────────────────────────
-
-  const connectToOpenAI = async (
-    isReturning: boolean,
-    phrasesLearned: number,
-  ) => {
+  const connectToOpenAI = async (caller: CallerRecord) => {
     const apiKey = process.env["OPENAI_API_KEY"];
     if (!apiKey) {
       logger.error("[Bridge] OPENAI_API_KEY not set");
@@ -203,12 +288,11 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
     openAiWs.on("open", () => {
       logger.info({ callSid }, "[OpenAI] Realtime WS connected");
 
-      // Configure the session
-      const sessionConfig = {
+      openAiWs!.send(JSON.stringify({
         type: "session.update",
         session: {
           modalities: ["text", "audio"],
-          instructions: buildSystemPrompt(isReturning, phrasesLearned),
+          instructions: buildSystemPrompt(caller),
           voice: "alloy",
           input_audio_format: "pcm16",
           output_audio_format: "pcm16",
@@ -222,10 +306,9 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
           temperature: 0.8,
           max_response_output_tokens: 150,
         },
-      };
-      openAiWs!.send(JSON.stringify(sessionConfig));
+      }));
 
-      // Trigger the opening greeting
+      // Kick off Voxa's opening line
       openAiWs!.send(JSON.stringify({ type: "response.create" }));
     });
 
@@ -243,7 +326,6 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
         case "session.created":
         case "session.updated": {
           sessionReady = true;
-          // Flush queued audio
           for (const payload of earlyAudio) {
             openAiWs!.send(JSON.stringify({
               type: "input_audio_buffer.append",
@@ -257,7 +339,6 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
         case "response.audio.delta": {
           const delta = event["delta"] as string | undefined;
           if (!delta) break;
-          // OpenAI sends 24kHz PCM → convert to mulaw 8kHz for Twilio
           const pcmBuf = Buffer.from(delta, "base64");
           const mulawBuf = pcm24kToMulaw(pcmBuf);
           sendToTwilio(mulawBuf.toString("base64"));
@@ -265,43 +346,58 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
         }
 
         case "input_audio_buffer.speech_started": {
-          // Caller started talking — clear Twilio's playback buffer (interruption)
           clearTwilioBuffer();
-          logger.info({ callSid }, "[Bridge] Speech detected — interruption cleared");
+          logger.info({ callSid }, "[Bridge] Speech detected — cleared playback");
           break;
         }
 
         case "conversation.item.input_audio_transcription.completed": {
-          const transcript = event["transcript"] as string | undefined;
-          if (transcript && callSid) {
-            const state = getLessonState(callSid);
-            if (state) {
-              state.turnCount += 1;
-              // Save to Supabase async (don't block the audio pipeline)
-              saveTurn(callSid, state.turnCount, transcript, "", state.phase).catch(
-                (err) => logger.error({ err }, "[Bridge] saveTurn failed"),
-              );
-            }
+          const transcript = (event["transcript"] as string | undefined)?.trim();
+          if (transcript) {
+            conversationLog.push(`User: ${transcript}`);
             logger.info({ callSid, transcript }, "[Bridge] User said");
+
+            if (callSid) {
+              const state = getLessonState(callSid);
+              if (state) {
+                state.turnCount += 1;
+                saveTurn(callSid, state.turnCount, transcript, "", state.phase).catch(
+                  (err) => logger.error({ err }, "[Bridge] saveTurn failed"),
+                );
+              }
+            }
+          }
+          break;
+        }
+
+        case "response.audio_transcript.done": {
+          // Log what Voxa said — useful for profile extraction context
+          const transcript = (event["transcript"] as string | undefined)?.trim();
+          if (transcript) {
+            conversationLog.push(`Voxa: ${transcript}`);
           }
           break;
         }
 
         case "response.done": {
-          // Check if the AI just said goodbye — track it loosely via output text
-          const output = event["response"] as { output?: Array<{ content?: Array<{ text?: string }> }> } | undefined;
+          const output = event["response"] as {
+            output?: Array<{ content?: Array<{ text?: string; transcript?: string }> }>;
+          } | undefined;
+
           const text = output?.output
             ?.flatMap((o) => o.content ?? [])
-            .map((c) => c.text ?? "")
+            .map((c) => c.text ?? c.transcript ?? "")
             .join(" ")
             .toLowerCase() ?? "";
 
+          const goodbyePhrases = [
+            "hasta luego", "au revoir", "tchau", "até logo",
+            "مع السلامة", "再见",
+            "goodbye", "see you next", "good luck", "take care"
+          ];
+
           if (
-            (text.includes("hasta luego") ||
-              text.includes("au revoir") ||
-              text.includes("tchau") ||
-              text.includes("goodbye") ||
-              text.includes("see you next")) &&
+            goodbyePhrases.some((p) => text.includes(p)) &&
             callSid &&
             getLessonState(callSid)
           ) {
@@ -332,7 +428,7 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
     });
   };
 
-  // ─── Handle Twilio events ───────────────────────────────────────────────────
+  // ─── Twilio event handling ──────────────────────────────────────────────────
 
   twilioWs.on("message", async (raw: Buffer) => {
     let msg: Record<string, unknown>;
@@ -357,13 +453,15 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
 
         const callerRecord = callerPhone
           ? await getOrCreateCaller(callerPhone)
-          : { totalCalls: 1, phrasesLearned: 0, isReturning: false };
+          : {
+              totalCalls: 1, phrasesLearned: 0, isReturning: false,
+              displayName: null, nativeLanguage: null, targetLanguage: null, learningGoal: null,
+            };
 
         createLessonState(callSid, callerPhone, callerRecord.phrasesLearned, callerRecord.isReturning);
         await createSession(callSid, callerPhone ?? undefined);
 
-        // Open OpenAI Realtime session with caller context
-        await connectToOpenAI(callerRecord.isReturning, callerRecord.phrasesLearned);
+        await connectToOpenAI(callerRecord);
         break;
       }
 
@@ -371,7 +469,6 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
         const media = msg["media"] as { payload: string; track: string } | undefined;
         if (!media || media.track !== "inbound" || lessonEnded) return;
 
-        // Convert Twilio mulaw 8kHz → PCM 24kHz → base64
         const mulawBuf = Buffer.from(media.payload, "base64");
         const pcmBuf = mulawToPcm24k(mulawBuf);
         const pcmB64 = pcmBuf.toString("base64");
@@ -397,6 +494,9 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
             if (callerPhone) {
               await updateCallerProgress(callerPhone, phrasesLearnedFromPhase(state.phase));
             }
+          }
+          if (callerPhone && conversationLog.length > 0) {
+            extractAndSaveProfile(callerPhone, conversationLog).catch(() => {});
           }
           deleteLessonState(callSid);
         }

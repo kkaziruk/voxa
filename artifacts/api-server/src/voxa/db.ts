@@ -36,13 +36,22 @@ export async function query<T = Record<string, unknown>>(
 export async function ensureSchema(): Promise<void> {
   await getPool().query(`
     CREATE TABLE IF NOT EXISTS callers (
-      id              SERIAL PRIMARY KEY,
-      phone_number    VARCHAR(20) UNIQUE NOT NULL,
-      total_calls     INTEGER NOT NULL DEFAULT 0,
-      phrases_learned INTEGER NOT NULL DEFAULT 0,
-      first_call_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      last_call_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      id               SERIAL PRIMARY KEY,
+      phone_number     VARCHAR(20) UNIQUE NOT NULL,
+      display_name     VARCHAR(100),
+      native_language  VARCHAR(30),
+      target_language  VARCHAR(30),
+      learning_goal    TEXT,
+      total_calls      INTEGER NOT NULL DEFAULT 0,
+      phrases_learned  INTEGER NOT NULL DEFAULT 0,
+      first_call_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_call_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+
+    ALTER TABLE callers ADD COLUMN IF NOT EXISTS display_name    VARCHAR(100);
+    ALTER TABLE callers ADD COLUMN IF NOT EXISTS native_language VARCHAR(30);
+    ALTER TABLE callers ADD COLUMN IF NOT EXISTS target_language VARCHAR(30);
+    ALTER TABLE callers ADD COLUMN IF NOT EXISTS learning_goal   TEXT;
 
     CREATE TABLE IF NOT EXISTS sessions (
       id               SERIAL PRIMARY KEY,

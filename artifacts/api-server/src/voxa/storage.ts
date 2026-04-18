@@ -5,6 +5,17 @@ export interface CallerRecord {
   totalCalls: number;
   phrasesLearned: number;
   isReturning: boolean;
+  displayName: string | null;
+  nativeLanguage: string | null;
+  targetLanguage: string | null;
+  learningGoal: string | null;
+}
+
+export interface CallerProfile {
+  displayName?: string;
+  nativeLanguage?: string;
+  targetLanguage?: string;
+  learningGoal?: string;
 }
 
 /**
@@ -19,22 +30,76 @@ export async function getOrCreateCaller(
     const rows = await query<{
       total_calls: number;
       phrases_learned: number;
+      display_name: string | null;
+      native_language: string | null;
+      target_language: string | null;
+      learning_goal: string | null;
     }>(
       `INSERT INTO callers (phone_number, total_calls)
        VALUES ($1, 1)
        ON CONFLICT (phone_number) DO UPDATE
          SET total_calls  = callers.total_calls + 1,
              last_call_at = NOW()
-       RETURNING total_calls, phrases_learned`,
+       RETURNING total_calls, phrases_learned, display_name, native_language, target_language, learning_goal`,
       [phoneNumber],
     );
     const row = rows[0];
     const totalCalls = row?.total_calls ?? 1;
     const phrasesLearned = row?.phrases_learned ?? 0;
-    return { totalCalls, phrasesLearned, isReturning: totalCalls > 1 };
+    return {
+      totalCalls,
+      phrasesLearned,
+      isReturning: totalCalls > 1,
+      displayName: row?.display_name ?? null,
+      nativeLanguage: row?.native_language ?? null,
+      targetLanguage: row?.target_language ?? null,
+      learningGoal: row?.learning_goal ?? null,
+    };
   } catch (err) {
     logger.error({ err, phoneNumber }, "[Storage] Failed to get/create caller");
-    return { totalCalls: 1, phrasesLearned: 0, isReturning: false };
+    return { totalCalls: 1, phrasesLearned: 0, isReturning: false, displayName: null, nativeLanguage: null, targetLanguage: null, learningGoal: null };
+  }
+}
+
+/**
+ * Update caller profile fields learned during a conversation.
+ * Only overwrites fields that are explicitly provided.
+ */
+export async function updateCallerProfile(
+  phoneNumber: string,
+  profile: CallerProfile,
+): Promise<void> {
+  const updates: string[] = [];
+  const values: unknown[] = [];
+  let idx = 1;
+
+  if (profile.displayName) {
+    updates.push(`display_name = $${idx++}`);
+    values.push(profile.displayName);
+  }
+  if (profile.nativeLanguage) {
+    updates.push(`native_language = $${idx++}`);
+    values.push(profile.nativeLanguage);
+  }
+  if (profile.targetLanguage) {
+    updates.push(`target_language = $${idx++}`);
+    values.push(profile.targetLanguage);
+  }
+  if (profile.learningGoal) {
+    updates.push(`learning_goal = $${idx++}`);
+    values.push(profile.learningGoal);
+  }
+
+  if (updates.length === 0) return;
+
+  values.push(phoneNumber);
+  try {
+    await query(
+      `UPDATE callers SET ${updates.join(", ")} WHERE phone_number = $${idx}`,
+      values,
+    );
+  } catch (err) {
+    logger.error({ err, phoneNumber }, "[Storage] Failed to update caller profile");
   }
 }
 
