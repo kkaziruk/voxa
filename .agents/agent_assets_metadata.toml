@@ -6,3 +6,9 @@ id = "iL1Iv_-EaYSeumFYiJfM5"
 uri = "file://voxa-code-review-report.md"
 type = "text"
 title = "Voxa Code Review Report"
+
+[[outputs]]
+id = "BQKPifJHuVbXSrLSjIO2d"
+uri = "file://voxa-code-review-report-v2.md"
+type = "text"
+title = "Voxa Code Review Report v2 — Railway Update"
