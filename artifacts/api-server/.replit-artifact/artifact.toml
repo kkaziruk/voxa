@@ -1,12 +1,12 @@
 kind = "api"
 previewPath = "/api" # TODO - should be excluded from preview in the first place
-title = "API Server"
+title = "Voxa"
 version = "1.0.0"
 id = "3B4_FFSkEVBkAeYMFRJ2e"
 
 [[services]]
 localPort = 8080
-name = "API Server"
+name = "Voxa"
 paths = ["/api"]
 
 [services.development]
