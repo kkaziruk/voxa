@@ -1,8 +1,8 @@
-![Voxa: real-time AI tutoring over an ordinary phone call](docs/header.png)
+![Voxa: an AI tutor you can phone](docs/header.png)
 
 # Voxa
 
-A real-time AI tutor over an ordinary phone line. The caller needs no app, data plan or smartphone. Voxa has to hold a natural conversation through narrow 8 kHz phone audio, stop the moment it is interrupted, answer in the caller's own language, and remember them on the next call.
+This is an AI tutor you can phone. You call a number, say what you want to learn, and it teaches you in your own language. You don't need an app, data or a smartphone.
 
 Built by Kaza-Zack Kazirukanyo and Mahmoud "Mansy" Hafez. Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
 
