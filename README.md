@@ -1,4 +1,4 @@
-![Voxa: a live AI tutor over an ordinary phone line](docs/header.png)
+![Voxa: real-time AI tutoring over an ordinary phone call](docs/header.png)
 
 # Voxa
 
@@ -28,7 +28,7 @@ Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
 
 One Node process bridges two live WebSockets per call. Express handles the webhook, and the same HTTP server upgrades `/api/media-stream` for the audio.
 
-## How the audio stays live
+## Audio handling
 
 **Two audio formats.** Phone networks carry 8 kHz, 8-bit mu-law. The model speaks 24 kHz, 16-bit PCM. [`audio.ts`](artifacts/api-server/src/voxa/audio.ts) implements G.711 mu-law directly and changes the rate by a factor of three. Going down, it averages each group of three samples, because keeping every third one folds high frequencies back into the voice as noise.
 
@@ -38,7 +38,7 @@ One Node process bridges two live WebSockets per call. Express handles the webho
 
 **Early audio.** Callers often speak before the model's session is ready. That audio is queued and replayed when the session opens.
 
-**Memory without an account.** The phone number is the identity. When the call ends, a second model reads the transcript and extracts a small profile as JSON. A field the caller did not mention stays empty.
+**Caller memory.** The phone number is the identity. When the call ends, a second model reads the transcript and extracts a small profile as JSON. A field the caller did not mention stays empty.
 
 ## Run it
 
