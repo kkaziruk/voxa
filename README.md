@@ -4,7 +4,7 @@
 
 A real-time AI tutor over an ordinary phone line. The caller needs no app, data plan or smartphone. Voxa has to hold a natural conversation through narrow 8 kHz phone audio, stop the moment it is interrupted, answer in the caller's own language, and remember them on the next call.
 
-Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
+Built by Kaza-Zack Kazirukanyo and Mahmoud "Mansy" Hafez. Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
 
 ## A call, end to end
 
