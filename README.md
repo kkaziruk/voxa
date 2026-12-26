@@ -1,8 +1,8 @@
-![Voxa, an AI tutor you reach by calling a phone number](docs/header.png)
+![Voxa: a live AI tutor over an ordinary phone line](docs/header.png)
 
 # Voxa
 
-An AI tutor you reach by calling a phone number. No app, no data plan, no smartphone: the caller dials, says what they want to learn, and Voxa teaches them in the language they speak.
+A real-time AI tutor over an ordinary phone line. The caller needs no app, data plan or smartphone. Voxa has to hold a natural conversation through narrow 8 kHz phone audio, stop the moment it is interrupted, answer in the caller's own language, and remember them on the next call.
 
 Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
 
@@ -28,11 +28,11 @@ Started at the 2026 Hesburgh Libraries Hackathon, University of Notre Dame.
 
 One Node process bridges two live WebSockets per call. Express handles the webhook, and the same HTTP server upgrades `/api/media-stream` for the audio.
 
-## The interesting problems
+## How the audio stays live
 
 **Two audio formats.** Phone networks carry 8 kHz, 8-bit mu-law. The model speaks 24 kHz, 16-bit PCM. [`audio.ts`](artifacts/api-server/src/voxa/audio.ts) implements G.711 mu-law directly and changes the rate by a factor of three. Going down, it averages each group of three samples, because keeping every third one folds high frequencies back into the voice as noise.
 
-**Chunks do not line up.** The model sends audio in pieces of any length, and a piece can end halfway through a sample. The converter keeps the leftover bytes for the next piece, so there are no clicks at the joins.
+**Uneven chunks.** The model sends audio in pieces of any length, and a piece can end halfway through a sample. The converter keeps the leftover bytes for the next piece, so there are no clicks at the joins.
 
 **Interruptions.** Twilio buffers several seconds of speech ahead of the caller. When the model detects the caller talking, the bridge clears that buffer and drops any half-converted audio, so Voxa goes quiet at once.
 
