@@ -13,6 +13,7 @@ import WebSocket from "ws";
 import OpenAI from "openai";
 import twilio from "twilio";
 import { logger } from "../lib/logger";
+import { Pcm24kToMulaw, mulawToPcm24k } from "./audio";
 import {
   createLessonState,
   getLessonState,
@@ -31,55 +32,6 @@ import {
 
 const REALTIME_URL =
   "wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview-2024-12-17";
-
-// ─── Audio conversion ─────────────────────────────────────────────────────────
-
-function mulawToPcm24k(mulawBuf: Buffer): Buffer {
-  const upsampleRatio = 3;
-  const out = Buffer.alloc(mulawBuf.length * upsampleRatio * 2);
-  let offset = 0;
-  for (const byte of mulawBuf) {
-    const sample = mulawToLinear(byte);
-    for (let i = 0; i < upsampleRatio; i++) {
-      out.writeInt16LE(sample, offset);
-      offset += 2;
-    }
-  }
-  return out;
-}
-
-function pcm24kToMulaw(pcmBuf: Buffer): Buffer {
-  const downsampleRatio = 3;
-  const outCount = Math.floor(pcmBuf.length / 2 / downsampleRatio);
-  const out = Buffer.alloc(outCount);
-  for (let i = 0; i < outCount; i++) {
-    const sample = pcmBuf.readInt16LE(i * downsampleRatio * 2);
-    out[i] = linearToMulaw(sample);
-  }
-  return out;
-}
-
-function mulawToLinear(byte: number): number {
-  byte = ~byte & 0xff;
-  const sign = byte & 0x80 ? -1 : 1;
-  const exponent = (byte >> 4) & 0x07;
-  const mantissa = byte & 0x0f;
-  const magnitude = ((mantissa << 1) + 33) << exponent;
-  return sign * (magnitude - 33);
-}
-
-function linearToMulaw(sample: number): number {
-  const BIAS = 33;
-  const MAX = 0x1fff;
-  let sign = 0;
-  if (sample < 0) { sign = 0x80; sample = -sample; }
-  sample += BIAS;
-  if (sample > MAX) sample = MAX;
-  let exponent = 7;
-  for (let m = 0x1000; (sample & m) === 0 && exponent > 0; m >>= 1) exponent--;
-  const mantissa = (sample >> (exponent + 1)) & 0x0f;
-  return ~(sign | (exponent << 4) | mantissa) & 0xff;
-}
 
 // ─── System prompt ────────────────────────────────────────────────────────────
 
@@ -221,6 +173,7 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
   let openAiWs: WebSocket | null = null;
   let sessionReady = false;
   const earlyAudio: string[] = [];
+  const toPhoneAudio = new Pcm24kToMulaw();
 
   // Accumulate user transcripts for profile extraction at end of call
   const conversationLog: string[] = [];
@@ -343,13 +296,14 @@ export async function handleMediaStream(twilioWs: WS): Promise<void> {
           const delta = event["delta"] as string | undefined;
           if (!delta) break;
           const pcmBuf = Buffer.from(delta, "base64");
-          const mulawBuf = pcm24kToMulaw(pcmBuf);
+          const mulawBuf = toPhoneAudio.convert(pcmBuf);
           sendToTwilio(mulawBuf.toString("base64"));
           break;
         }
 
         case "input_audio_buffer.speech_started": {
           clearTwilioBuffer();
+          toPhoneAudio.reset();
           logger.info({ callSid }, "[Bridge] Speech detected — cleared playback");
           break;
         }
