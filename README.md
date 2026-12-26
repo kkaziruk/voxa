@@ -1,3 +1,5 @@
+![Voxa, an AI tutor you reach by calling a phone number](docs/header.png)
+
 # Voxa
 
 An AI tutor you reach by calling a phone number. No app, no data plan, no smartphone: the caller dials, says what they want to learn, and Voxa teaches them in the language they speak.
